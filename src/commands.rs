@@ -1598,8 +1598,76 @@ pub fn use_cluster(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rename a kubeconfig's clusters, users and contexts after the heimdall cluster, rewriting
+/// the references between them and `current-context`.
+///
+/// k3s (and many other distributions) name everything `default`, so without this every
+/// cluster merged into ~/.kube/config overwrites the previous one's entries and the active
+/// context is always just "default" — kubectl, k9s and prompts can't tell dev from prod.
+/// A section with a single entry is renamed to `cluster_name`; with several entries each
+/// becomes `<cluster_name>-<original name>` so they stay distinct.
+fn namespace_kubeconfig(config: &mut serde_yaml::Value, cluster_name: &str) {
+    use std::collections::HashMap;
+
+    fn rename_section(
+        config: &mut serde_yaml::Value,
+        section: &str,
+        cluster_name: &str,
+    ) -> HashMap<String, String> {
+        let mut renames = HashMap::new();
+        let Some(items) = config.get_mut(section).and_then(|s| s.as_sequence_mut()) else {
+            return renames;
+        };
+        let single = items.len() == 1;
+        for item in items.iter_mut() {
+            let Some(old) = item.get("name").and_then(|n| n.as_str()).map(str::to_owned) else {
+                continue;
+            };
+            let new = if single {
+                cluster_name.to_owned()
+            } else {
+                format!("{cluster_name}-{old}")
+            };
+            item["name"] = serde_yaml::Value::String(new.clone());
+            renames.insert(old, new);
+        }
+        renames
+    }
+
+    let clusters = rename_section(config, "clusters", cluster_name);
+    let users = rename_section(config, "users", cluster_name);
+    let contexts = rename_section(config, "contexts", cluster_name);
+
+    // point each context at the renamed cluster and user
+    if let Some(items) = config.get_mut("contexts").and_then(|s| s.as_sequence_mut()) {
+        for item in items.iter_mut() {
+            let Some(ctx) = item.get_mut("context") else {
+                continue;
+            };
+            for (field, renames) in [("cluster", &clusters), ("user", &users)] {
+                if let Some(new) = ctx
+                    .get(field)
+                    .and_then(|v| v.as_str())
+                    .and_then(|old| renames.get(old))
+                {
+                    ctx[field] = serde_yaml::Value::String(new.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(new) = config
+        .get("current-context")
+        .and_then(|v| v.as_str())
+        .and_then(|old| contexts.get(old))
+        .cloned()
+    {
+        config["current-context"] = serde_yaml::Value::String(new);
+    }
+}
+
 /// Merge a kubeconfig file into the default ~/.kube/config
-fn merge_kubeconfig_into_default(source_path: &PathBuf, _cluster_name: &str) -> Result<()> {
+fn merge_kubeconfig_into_default(source_path: &PathBuf, cluster_name: &str) -> Result<()> {
     let home_dir = dirs::home_dir().context("Failed to determine home directory")?;
     let default_kubeconfig = home_dir.join(".kube").join("config");
 
@@ -1611,8 +1679,10 @@ fn merge_kubeconfig_into_default(source_path: &PathBuf, _cluster_name: &str) -> 
     // Read the source kubeconfig (cluster we want to use)
     let source_content =
         fs::read_to_string(source_path).context("Failed to read cluster kubeconfig")?;
-    let source_config: serde_yaml::Value =
+    let mut source_config: serde_yaml::Value =
         serde_yaml::from_str(&source_content).context("Failed to parse cluster kubeconfig")?;
+    // name the entries after the heimdall cluster instead of k3s's shared "default"
+    namespace_kubeconfig(&mut source_config, cluster_name);
 
     // Read existing default kubeconfig (if it exists)
     let mut default_config: serde_yaml::Value = if default_kubeconfig.exists() {
@@ -1686,6 +1756,69 @@ fn merge_kubeconfig_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_k3s_default_entries_after_the_cluster() {
+        let mut config: serde_yaml::Value = serde_yaml::from_str(
+            "apiVersion: v1\nkind: Config\ncurrent-context: default\n\
+             clusters:\n- name: default\n  cluster:\n    server: https://172.20.32.31:6443\n\
+             users:\n- name: default\n  user:\n    token: x\n\
+             contexts:\n- name: default\n  context:\n    cluster: default\n    user: default\n",
+        )
+        .unwrap();
+
+        namespace_kubeconfig(&mut config, "dev");
+
+        assert_eq!(config["current-context"].as_str(), Some("dev"));
+        assert_eq!(config["clusters"][0]["name"].as_str(), Some("dev"));
+        assert_eq!(config["users"][0]["name"].as_str(), Some("dev"));
+        assert_eq!(config["contexts"][0]["name"].as_str(), Some("dev"));
+        assert_eq!(
+            config["contexts"][0]["context"]["cluster"].as_str(),
+            Some("dev")
+        );
+        assert_eq!(
+            config["contexts"][0]["context"]["user"].as_str(),
+            Some("dev")
+        );
+        // the rest of each entry is untouched
+        assert_eq!(
+            config["clusters"][0]["cluster"]["server"].as_str(),
+            Some("https://172.20.32.31:6443")
+        );
+    }
+
+    #[test]
+    fn prefixes_entries_when_a_kubeconfig_has_several() {
+        let mut config: serde_yaml::Value = serde_yaml::from_str(
+            "current-context: admin@talos\n\
+             clusters:\n- name: talos\n  cluster: {}\n- name: other\n  cluster: {}\n\
+             users:\n- name: admin@talos\n  user: {}\n\
+             contexts:\n- name: admin@talos\n  context:\n    cluster: talos\n    user: admin@talos\n",
+        )
+        .unwrap();
+
+        namespace_kubeconfig(&mut config, "talos-dev");
+
+        assert_eq!(
+            config["clusters"][0]["name"].as_str(),
+            Some("talos-dev-talos")
+        );
+        assert_eq!(
+            config["clusters"][1]["name"].as_str(),
+            Some("talos-dev-other")
+        );
+        assert_eq!(config["users"][0]["name"].as_str(), Some("talos-dev"));
+        assert_eq!(
+            config["contexts"][0]["context"]["cluster"].as_str(),
+            Some("talos-dev-talos")
+        );
+        assert_eq!(
+            config["contexts"][0]["context"]["user"].as_str(),
+            Some("talos-dev")
+        );
+        assert_eq!(config["current-context"].as_str(), Some("talos-dev"));
+    }
 
     #[test]
     fn splits_server_urls_into_host_and_port() {
